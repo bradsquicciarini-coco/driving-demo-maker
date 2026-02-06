@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 
+import cv2
 import tqdm
 import av
 import numpy as np
@@ -44,6 +45,8 @@ def draw(input_dir, output_dir, py, input_prefix=""):
     frame_times_s = np.load(input_dir / "frame_times.npy") / 1e9 - OFFSET_MS / 1e3
     frame_positions = np.load(input_dir / "frame_positions.npy")
     frame_orientations = np.load(input_dir / "frame_orientations.npy")
+    frame_paths = np.load(input_dir / "frame_paths.npy")
+    frame_states = np.load(input_dir / "frame_states.npy")
 
     output_path = os.path.join(full_output_dir, basename + ".mp4")
 
@@ -69,9 +72,7 @@ def draw(input_dir, output_dir, py, input_prefix=""):
 
         odom_from_local = rot_from_quat(frame_orientations[i])
         local_from_odom = odom_from_local.T
-        frame_positions_local = np.einsum(
-            "ij,kj->ki", local_from_odom, frame_positions[i : i + NUM_PTS] - frame_positions[i]
-        ).astype(np.float32)
+        frame_positions_local = np.einsum("ij,kj->ki", local_from_odom, frame_positions[i : i + NUM_PTS] - frame_positions[i]).astype(np.float32)
 
         t_local = frame_times_s[i : i + NUM_PTS] - frame_times_s[i]
         x_interp = np.interp(t_anchors, t_local, frame_positions_local[:, 0])
@@ -86,6 +87,14 @@ def draw(input_dir, output_dir, py, input_prefix=""):
         )
         # future_poses = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [5, 0, 0], [10, 0, 0]])
 
+        future_poses = np.hstack(
+            [
+                frame_paths[i, :, 0:1],
+                frame_paths[i, :, 1:2],
+                np.zeros_like(frame_paths[i, :, 1:2]),
+            ]
+        )
+
         # project path to image pts
         # img = np.array(frame)
         if not isinstance(frame, np.ndarray):
@@ -96,6 +105,9 @@ def draw(input_dir, output_dir, py, input_prefix=""):
         p, y = py
         R = rot_from_euler([np.radians(p), -np.radians(y), 0])
         img = draw_path(future_poses, img.copy(), K=K, R=R, D=D, fill_color=(66, 237, 66), line_color=None, width=0.25)
+
+        img = draw_status_bar(img.copy(), mode="auto" if frame_states[i] == 2 else "manual")
+
         av_frame = av.VideoFrame.from_ndarray(img)
         packet = stream.encode(av_frame)
         if packet:
@@ -106,6 +118,48 @@ def draw(input_dir, output_dir, py, input_prefix=""):
     if packet:
         output.mux(packet)
     output.close()
+
+
+def draw_status_bar(img, mode, pad=12):
+    """
+    Draw bottom-right status: green dot + 'auto' or red dot + 'manual'.
+    img: BGR uint8 image (OpenCV)
+    mode: "auto" or "manual"
+    """
+    text = "auto" if mode == "auto" else "manual"
+    color = (0, 255, 0) if mode == "auto" else (255, 0, 0)  # BGR
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 1
+    thickness = 2
+
+    (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+
+    # Layout
+    radius = 8
+    gap = 10  # gap between dot and text
+    box_w = radius * 2 + gap + tw + pad * 2
+    box_h = max(th + baseline, radius * 2) + pad * 2
+
+    h, w = img.shape[:2]
+    x2, y2 = w - pad, h - pad
+    x1, y1 = x2 - box_w, y2 - box_h
+
+    # Background box (semi-transparent)
+    overlay = img.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.45, img, 0.55, 0, img)
+
+    # Dot
+    dot_center = (x1 + pad + radius, y1 + box_h // 2)
+    cv2.circle(img, dot_center, radius, color, -1, lineType=cv2.LINE_AA)
+
+    # Text (vertically centered to dot)
+    cy = dot_center[1]
+    text_org = (dot_center[0] + radius + gap, cy + th // 2)
+    cv2.putText(img, text, text_org, font, scale, color, thickness, cv2.LINE_AA)
+
+    return img
 
 
 if __name__ == "__main__":

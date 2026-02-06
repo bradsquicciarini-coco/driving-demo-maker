@@ -13,3 +13,5 @@ all_data
 videos
 flattened_videos
 staging
+*.csv
+ap-demo

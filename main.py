@@ -1,3 +1,4 @@
+import traceback
 import os
 from datetime import datetime
 from pathlib import Path
@@ -5,7 +6,6 @@ from typing import List
 import subprocess
 
 import av
-import cv2
 import numpy as np
 from mcap.reader import make_reader
 from mcap_protobuf.decoder import DecoderFactory as ProtobufDecoderFactory
@@ -27,12 +27,23 @@ def get_aligned_data(input_filepath):
     encoded_frames, frame_times = [], []
     poses, pose_times = [], []
     speeds = []
+    plans = []
+    autopilot_state = 0
+    frame_states = []
 
     # collect all data
     with open(input_filepath, "rb") as stream:
         reader = make_reader(stream, decoder_factories=[ROS1DecoderFactory(), ProtobufDecoderFactory()])
         found_keyframe = False
-        for _, channel, _, d_msg in reader.iter_decoded_messages(topics=["robot.h264_video.front", "/odom", "/speed_fb"]):
+        for _, channel, _, d_msg in reader.iter_decoded_messages(
+            topics=[
+                "robot.h264_video.front",
+                "/odom",
+                "/speed_fb",
+                "/global_planner/plan",
+                "/autopilot/state",
+            ]
+        ):
             # frames
             if channel.topic == "robot.h264_video.front":
                 ts = int(d_msg.timestamp.seconds * 1e9 + d_msg.timestamp.nanos)
@@ -47,6 +58,9 @@ def get_aligned_data(input_filepath):
 
                 encoded_frames.append(encoded_frame)
                 frame_times.append(ts)
+                frame_states.append(autopilot_state)
+            elif channel.topic == "/autopilot/state":
+                autopilot_state = d_msg.state
             # Odom
             elif channel.topic == "/odom":
                 pose_ts = int(d_msg.header.stamp.to_time() * 1e9)
@@ -72,10 +86,25 @@ def get_aligned_data(input_filepath):
             elif channel.topic == "/speed_fb":
                 speeds.append([d_msg.speed_timestamp * 1e3, d_msg.car_speed])
 
+            elif channel.topic == "/global_planner/plan":
+                plan_ts = int(d_msg.header.stamp.to_time() * 1e9)
+                path = [(p.pose.position.x, p.pose.position.y) for p in d_msg.poses]
+                plans.append([plan_ts, path])
+
     frame_times = np.array(frame_times) - OFFSET_MS * 1e6  # TODO(Brad): do we want to do this here? or later
     pose_times = np.array(pose_times)
     poses = np.array(poses)
     speeds = np.array(speeds)
+
+    frame_paths = []
+    path_idx = 0
+    for frame_ts in frame_times:
+        # fast forward until path_idx within 100ms of frame
+        while plans[path_idx][0] < int(frame_ts - 100 / 1000 * 1e9):
+            path_idx += 1
+            if path_idx > len(plans):
+                raise ValueError(f"Went past plans: {path_idx=} {len(plans)=}")
+        frame_paths.append(plans[path_idx][1])
 
     pose_interp = np.array([np.interp(frame_times, pose_times, poses[:, i]) for i in range(poses.shape[1])]).T
 
@@ -90,6 +119,8 @@ def get_aligned_data(input_filepath):
         frame_orientations=pose_interp[:, 3:7],
         frame_linear_velocities=pose_interp[:, 7:10],
         frame_angular_velocities=pose_interp[:, 10:13],
+        frame_paths=np.array(frame_paths),
+        frame_states=np.array(frame_states),
     )
 
 
@@ -112,7 +143,16 @@ def format_mcap(input_fp, output_dir):
     os.remove(output_bytestream)
 
     # frame speeds
-    keys = ["frame_times", "frame_speeds", "frame_positions", "frame_orientations", "frame_linear_velocities", "frame_angular_velocities"]
+    keys = [
+        "frame_times",
+        "frame_speeds",
+        "frame_positions",
+        "frame_orientations",
+        "frame_linear_velocities",
+        "frame_angular_velocities",
+        "frame_paths",
+        "frame_states",
+    ]
     for key in keys:
         output_path = os.path.join(output_dir, f"{key}.npy")
         assert data[key].shape[0] == n_frames, f"{key=} in {input_fp=} does not have correct n_elements: {data[key].shape[0]} != {n_frames=}"
@@ -128,7 +168,20 @@ def prepare_data(device_id, start, end, output_dir, py):
     output_path = os.path.join(tmp_dir, f"{prefix}.mcap")
 
     # download clip from foxglove
-    download_data(output_path, device_id, start, end, topics=["/odom", "robot.h264_video.front", "/speed_fb"], overwrite=False)
+    download_data(
+        output_path,
+        device_id,
+        start,
+        end,
+        topics=[
+            "/odom",
+            "robot.h264_video.front",
+            "/speed_fb",
+            "/global_planner/plan",
+            "/autopilot/state",
+        ],
+        overwrite=False,
+    )
 
     # convert mcap into frame align mp4 + positions
     output_dir = format_mcap(output_path, output_dir)
@@ -190,7 +243,8 @@ def draw(input_dir, output_dir, py):
     NUM_PTS = plan_len_seconds * 20
 
     output = av.open(output_path, mode="w")
-    stream = output.add_stream("h264_videotoolbox", rate=20)
+    stream = output.add_stream("h264", rate=20)
+    # stream = output.add_stream("h264_videotoolbox", rate=20)
     stream.width = INPUT_W
     stream.height = INPUT_H
     stream.pix_fmt = "yuv420p"
@@ -215,7 +269,7 @@ def draw(input_dir, output_dir, py):
         # future_poses = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [5, 0, 0], [10, 0, 0]])
 
         # project path to image pts
-        img = np.array(frame)
+        img = np.array(frame.numpy())
 
         p, y = py
         R = rot_from_euler([np.radians(p), -np.radians(y), 0])
@@ -246,7 +300,7 @@ def download_data(
     if not os.path.exists(dir_path):
         print(f"Creating directory: {dir_path}")
         os.makedirs(dir_path)
-    print(f'{output_file=}')
+    print(f"{output_file=}")
     if os.path.exists(output_file) and not overwrite:
         print(f"File {output_file} already exists. Skipping download")
         return
@@ -272,11 +326,15 @@ def main():
         end = datetime.fromtimestamp(float(row.end_ts))
         # pitch, yaw = row.pitch, row.yaw
         pitch, yaw = 0, 0
-        city = row['City']
-        group = row['Group']
+        city = row["City"]
+        group = row["Group"]
         date_fmt = start.strftime("%Y%m%d_%H%M%S")
         output_dir = f"./all_data/{city}/{group}/{date_fmt}/"
-        prepare_data(DEVICE_ID, start, end, output_dir, py=[pitch, yaw])
+        try:
+            prepare_data(DEVICE_ID, start, end, output_dir, py=[pitch, yaw])
+        except Exception as e:
+            print(f"{DEVICE_ID=}, {start=}, {end=}, {output_dir=}, {e=}")
+            print(traceback.print_exc())
 
 
 if __name__ == "__main__":

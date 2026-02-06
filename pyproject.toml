@@ -13,7 +13,8 @@ dependencies = [
     "numpy>=2.2.4",
     "opencv-python>=4.11.0.86",
     "pandas>=2.2.3",
-    "torch>=2.6.0",
-    "torchcodec>=0.2.1",
+    "torch>=2.9.1",
+    "torchcodec>=0.8.1",
     "tqdm>=4.67.1",
+    "transformers>=4.57.1",
 ]
